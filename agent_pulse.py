@@ -520,7 +520,7 @@ def classify_agent_level(
         return "other"
     if normalized_type in {"metaswarm-sub-agent", "metaswarm-worker", "stampede-agent", "dispatch-worker"}:
         return "workers"
-    if normalized_type in {"task", "explore"}:
+    if normalized_type in {"task", "explore", "general-purpose"}:
         return "workers"
     if normalized_type in {"metaswarm-squad"}:
         return "squad_leads"
@@ -830,7 +830,7 @@ class SessionEventTailer:
 
                 self.store.set_log_offset(key, size)
                 text = chunk.decode("utf-8", errors="replace")
-                base_source = f"evt:{d.name}:{last_off}"
+                base_source = f"evt:{d.name}"
 
                 # Detect the session-level model to use as fallback
                 session_model = self._detect_session_model(text)
@@ -854,13 +854,20 @@ class SessionEventTailer:
                     if ev_type == "tool.execution_complete":
                         # Correlate outcome back to the matching start event
                         tid = dd.get("toolCallId")
+                        outcome = None
+                        success = dd.get("success")
+                        if success is True:
+                            outcome = "success"
+                        elif success is False:
+                            outcome = "failure"
                         if tid and tid in agent_starts:
                             idx = agent_starts[tid]
-                            success = dd.get("success")
-                            if success is True:
+                            if outcome == "success":
                                 out[idx] = dataclasses.replace(out[idx], outcome="success")
-                            elif success is False:
+                            elif outcome == "failure":
                                 out[idx] = dataclasses.replace(out[idx], outcome="failure")
+                        if tid and outcome:
+                            self.store.update_agent_event_outcome(f"{base_source}:tool:{tid}", outcome)
                         continue
 
                     if "agent_type" not in line:
@@ -912,7 +919,8 @@ class SessionEventTailer:
                         except Exception:
                             pass
 
-                    source = f"{base_source}:L{i}"
+                    tid = dd.get("toolCallId")
+                    source = f"{base_source}:tool:{tid}" if tid else f"{base_source}:{last_off}:L{i}"
                     event_idx = len(out)
                     out.append(AgentEvent(
                         ts=ts, agent_type=agent_type,
@@ -921,7 +929,6 @@ class SessionEventTailer:
                     ))
 
                     # Track toolCallId for outcome correlation
-                    tid = dd.get("toolCallId")
                     if tid:
                         agent_starts[tid] = event_idx
 
@@ -1763,6 +1770,8 @@ class PulseStore:
 
             CREATE INDEX IF NOT EXISTS idx_agent_events_ts ON agent_events(ts);
             CREATE INDEX IF NOT EXISTS idx_agent_events_type ON agent_events(agent_type);
+            CREATE INDEX IF NOT EXISTS idx_agent_events_live_lookup
+              ON agent_events(agent_type, name, model, outcome, ts);
 
             CREATE TABLE IF NOT EXISTS log_offsets (
               path TEXT PRIMARY KEY,
@@ -1854,6 +1863,15 @@ class PulseStore:
                     )
         self._con.commit()
         return inserted
+
+    def update_agent_event_outcome(self, source: str, outcome: str) -> None:
+        if outcome not in {"success", "failure"}:
+            return
+        self._con.execute(
+            "UPDATE agent_events SET outcome = ? WHERE source = ? AND outcome = 'unknown'",
+            (outcome, source),
+        )
+        self._con.commit()
 
     def maybe_record_agent_pid(self, pid: int, ts: int, cmd: str) -> bool:
         try:
@@ -2024,11 +2042,29 @@ class PulseStore:
         """
         cur = self._con.cursor()
         cur.execute(
-            "SELECT COUNT(*) FROM agent_events WHERE ts>=? AND outcome = 'unknown' AND agent_type NOT LIKE 'metaswarm-%'",
+            """
+            SELECT u.agent_type, u.name
+            FROM agent_events AS u
+            WHERE u.ts>=?
+              AND u.outcome = 'unknown'
+              AND u.agent_type NOT LIKE 'metaswarm-%'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM agent_events AS done
+                WHERE done.ts >= u.ts
+                  AND done.outcome != 'unknown'
+                  AND done.agent_type = u.agent_type
+                  AND COALESCE(done.name, '') = COALESCE(u.name, '')
+                  AND COALESCE(done.model, '') = COALESCE(u.model, '')
+              )
+            """,
             (since_ts,),
         )
-        row = cur.fetchone()
-        return int(row[0]) if row and row[0] is not None else 0
+        return sum(
+            1
+            for agent_type, name in cur.fetchall()
+            if classify_agent_level(str(agent_type), name) == "workers"
+        )
 
     def running_agent_events_since(self, since_ts: int, limit: int = 500) -> List[Tuple[int, str, Optional[str], Optional[str]]]:
         """Return recent event-stream agents that still look in-flight."""
@@ -2036,9 +2072,20 @@ class PulseStore:
         cur.execute(
             """
             SELECT ts, agent_type, name, model
-            FROM agent_events
-            WHERE ts>=? AND outcome = 'unknown' AND agent_type NOT LIKE 'metaswarm-%'
-            ORDER BY ts DESC, id DESC
+            FROM agent_events AS u
+            WHERE u.ts>=?
+              AND u.outcome = 'unknown'
+              AND u.agent_type NOT LIKE 'metaswarm-%'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM agent_events AS done
+                WHERE done.ts >= u.ts
+                  AND done.outcome != 'unknown'
+                  AND done.agent_type = u.agent_type
+                  AND COALESCE(done.name, '') = COALESCE(u.name, '')
+                  AND COALESCE(done.model, '') = COALESCE(u.model, '')
+              )
+            ORDER BY u.ts DESC, u.id DESC
             LIMIT ?
             """,
             (since_ts, limit),
@@ -2183,6 +2230,8 @@ class MetricsEngine:
     def _agent_type_from_cmd(cmd: str) -> str:
         lower = cmd.lower()
         for t in AGENT_TYPES:
+            if t in {"copilot", "process", "tmux-pane"}:
+                continue
             if t in lower:
                 return t
         if "copilot" in lower:
@@ -2367,10 +2416,9 @@ class MetricsEngine:
         spawned_by_type_24h = self.store.agent_events_by_type_since(ts - 24 * 3600)
         recent_events = self.store.recent_agent_events(limit=18)
 
-        # Velocity: agents launched per hour over last hour
+        # Velocity: agents launched per hour over the last rolling hour.
         spawned_last_hour = self.store.agent_events_count_since(ts - 3600)
-        elapsed_hours = min(1.0, (time.time() - self._started_at) / 3600) or 1.0
-        velocity = round(spawned_last_hour / elapsed_hours, 1) if elapsed_hours > 0 else 0.0
+        velocity = round(float(spawned_last_hour), 1)
         if velocity > self._peak_velocity:
             self._peak_velocity = velocity
 
@@ -2400,6 +2448,7 @@ class MetricsEngine:
             for run in metaswarm_runs
             if any(commander_is_active(c) for c in run.commanders)
         ]
+        has_active_metaswarm = bool(active_metaswarm_runs)
         display_metaswarm_runs = active_metaswarm_runs or (metaswarm_runs[:1] if metaswarm_runs else [])
 
         def commander_running_workers(c: MetaswarmCommander) -> int:
@@ -2518,7 +2567,7 @@ class MetricsEngine:
                 metaswarm_level_counts["workers"] += commander_running_workers(commander)
                 metaswarm_level_counts["reviewers"] += commander.reviewers_seen
                 metaswarm_level_counts["other"] += commander.other_children_seen
-        if display_metaswarm_runs:
+        if has_active_metaswarm:
             # For Stampede/Agent Conductor runs, commander telemetry is the
             # authoritative source for live swarm levels. Process/event scans are
             # useful hints, but stale tmux panes and recent launch logs can
@@ -2528,6 +2577,11 @@ class MetricsEngine:
         else:
             for level, count in metaswarm_level_counts.items():
                 live_level_counts[level] = max(live_level_counts.get(level, 0), count)
+        if running_subagents_from_events:
+            live_level_counts["workers"] = max(
+                live_level_counts.get("workers", 0),
+                running_subagents_from_events,
+            )
         total_live_agents = sum(live_level_counts.values())
         live_agents = all_live_agents[:80]
         live_running_count = sum(
@@ -2539,17 +2593,13 @@ class MetricsEngine:
         # Use the same leaf sub-agent aggregate rendered in the detailed level
         # rows, so the top "live sub-agents" line never drifts from the dashboard
         # breakdown by accidentally including commanders, squads, or reviewers.
-        running_subagents = (
-            metaswarm_children_running
-            if display_metaswarm_runs
-            else live_level_counts.get("workers", 0)
-        )
-        subagents_last5m = (
-            metaswarm_children_last5m
-            if display_metaswarm_runs
-            else agent_events_last5m
-        )
         launch_level_counts_5m = self.store.agent_events_by_level_since(ts - 5 * 60)
+        recent_subagent_launches = launch_level_counts_5m.get("workers", 0)
+        running_subagents = live_level_counts.get("workers", 0)
+        subagents_last5m = max(
+            metaswarm_children_last5m if has_active_metaswarm else 0,
+            recent_subagent_launches,
+        )
 
         # Feature 1: Success rate
         success_count, fail_count, rate_total = self.store.success_rate_since(ts - 24 * 3600)
