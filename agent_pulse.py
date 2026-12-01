@@ -1793,8 +1793,6 @@ class PulseStore:
 
             CREATE INDEX IF NOT EXISTS idx_agent_events_ts ON agent_events(ts);
             CREATE INDEX IF NOT EXISTS idx_agent_events_type ON agent_events(agent_type);
-            CREATE INDEX IF NOT EXISTS idx_agent_events_live_lookup
-              ON agent_events(agent_type, name, model, outcome, ts);
 
             CREATE TABLE IF NOT EXISTS log_offsets (
               path TEXT PRIMARY KEY,
@@ -1829,6 +1827,12 @@ class PulseStore:
                 self._con.commit()
             except sqlite3.OperationalError:
                 pass  # column already exists
+
+        self._con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_events_live_lookup "
+            "ON agent_events(agent_type, name, model, outcome, ts)"
+        )
+        self._con.commit()
 
         # One-time backfill: reset event file offsets so model/outcome inference can fill gaps
         null_model_count = self._con.execute(

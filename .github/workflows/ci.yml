@@ -24,6 +24,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Run dashboard tests
+        run: python -m unittest discover -s tests -v
+
       - name: Smoke test — help
         run: python agent_pulse.py --help
 
