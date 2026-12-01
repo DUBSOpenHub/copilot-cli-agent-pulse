@@ -26,6 +26,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import dataclasses
 from dataclasses import dataclass, field
@@ -33,16 +34,38 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from rich.align import Align
-from rich.console import Group
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
+try:
+    from rich.align import Align
+    from rich.console import Group
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
 
-from textual.app import App, ComposeResult
-from textual.containers import Grid, Horizontal, Vertical
-from textual.reactive import reactive
-from textual.widgets import DataTable, Footer, Static
+    from textual.app import App, ComposeResult
+    from textual.containers import Grid, Horizontal, Vertical
+    from textual.reactive import reactive
+    from textual.widgets import DataTable, Footer, Static
+except ModuleNotFoundError as exc:
+    if __name__ != "__main__" or exc.name not in {"rich", "textual"}:
+        raise
+
+    project_dir = Path(__file__).resolve().parent
+    venv_dir = project_dir / ".venv"
+    venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if (
+        venv_python.is_file()
+        and Path(sys.prefix).resolve() != venv_dir.resolve()
+        and Path(sys.executable).absolute() != venv_python.absolute()
+    ):
+        os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+    python = "python" if os.name == "nt" else "python3"
+    venv_command = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
+    raise SystemExit(
+        "Agent Pulse requires Rich and Textual. From the repository directory, run:\n"
+        f"  {python} -m venv .venv\n"
+        f"  {venv_command} -m pip install -r requirements.txt"
+    ) from None
 
 
 # ----------------------------

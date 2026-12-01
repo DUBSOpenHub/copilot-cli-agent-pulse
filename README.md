@@ -75,10 +75,12 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
 # Launch the dashboard
-agentpulse
+python3 agent_pulse.py
 ```
 
-That's it. The dashboard auto-detects your Copilot CLI sessions and starts monitoring.
+That's it. The dashboard auto-detects your GitHub Copilot CLI sessions and starts monitoring.
+If system Python cannot import the dependencies, a direct launch automatically uses the
+project's `.venv` created above. The `agentpulse` alias below opens a separate window.
 
 ### Shell Commands
 
